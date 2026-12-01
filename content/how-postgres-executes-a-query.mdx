@@ -1,0 +1,193 @@
+---
+title: "How Postgres Executes a Query"
+publishedAt: "2026-11-06"
+summary: "From the parser and parse tree through the planner to the executor - what happens between sending a query and getting rows back."
+hidden: true
+---
+
+# How Postgres Executes a Query
+
+When you send `SELECT ...` to Postgres, it doesn't go straight to your tables. It passes through a pipeline: text is parsed into a tree, that tree is resolved against your schema, views and rules are expanded, an optimizer turns the result into a physical plan, and an executor pulls rows one at a time until your client has them all.
+
+Those stages are worth knowing separately, because they fail differently, cost differently, and explain different `EXPLAIN` output.
+
+<div className="my-6 flex flex-col items-center">
+  <div className="w-full rounded-lg border border-border bg-card px-4 py-3 text-center text-sm">
+    <strong>SQL text from client</strong>
+    <div className="text-muted-foreground text-xs">Query message over the wire protocol</div>
+  </div>
+  <div className="py-1 text-lg" aria-hidden>↓</div>
+  <div className="w-full rounded-lg border border-border bg-card px-4 py-3 text-center text-sm">
+    <strong>Parser → Raw Parse Tree</strong>
+    <div className="text-muted-foreground text-xs">Lexer + grammar, syntax only</div>
+  </div>
+  <div className="py-1 text-lg" aria-hidden>↓</div>
+  <div className="w-full rounded-lg border border-border bg-card px-4 py-3 text-center text-sm">
+    <strong>Analyzer → Query Tree</strong>
+    <div className="text-muted-foreground text-xs">Names resolved to OIDs, types assigned</div>
+  </div>
+  <div className="py-1 text-lg" aria-hidden>↓</div>
+  <div className="w-full rounded-lg border border-border bg-card px-4 py-3 text-center text-sm">
+    <strong>Rewriter → Rewritten Query Tree</strong>
+    <div className="text-muted-foreground text-xs">Views and rules expanded into base tables</div>
+  </div>
+  <div className="py-1 text-lg" aria-hidden>↓</div>
+  <div className="w-full rounded-lg border border-border bg-card px-4 py-3 text-center text-sm">
+    <strong>Planner → Plan</strong>
+    <div className="text-muted-foreground text-xs">Optimizer picks a physical route</div>
+  </div>
+  <div className="py-1 text-lg" aria-hidden>↓</div>
+  <div className="w-full rounded-lg border border-border bg-card px-4 py-3 text-center text-sm">
+    <strong>Executor → Tuple stream</strong>
+    <div className="text-muted-foreground text-xs">PlanState nodes pull rows one at a time</div>
+  </div>
+  <div className="py-1 text-lg" aria-hidden>↓</div>
+  <div className="w-full rounded-lg border border-border bg-card px-4 py-3 text-center text-sm">
+    <strong>Rows returned to client</strong>
+    <div className="text-muted-foreground text-xs">DataRow + CommandComplete on the wire</div>
+  </div>
+</div>
+
+Let's follow one query through the whole thing:
+
+```sql
+SELECT id, total
+FROM orders
+WHERE tenant_id = 42 AND status = 'paid'
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+Every stage gets an input, produces an output, and can reject the query. No stage jumps ahead - the executor, for example, never sees SQL. It only sees a finished plan.
+
+## 1. A backend receives the query
+
+Every connection is a backend process: it parses, plans, and runs queries for that one client until the connection closes. You need one to even start - which is why connection limits matter before anything else. (See [Connection pool exhaustion](/blog/connection-pool-exhaustion).)
+
+The client sends a query over the wire protocol. There are two flavors:
+
+- **Simple protocol** - the whole string in one `Query` message, common from `psql`. Postgres parses, analyzes, plans, and executes it in one go.
+- **Extended protocol** - used by most drivers for parameterized queries. The client sends `Parse`, `Bind`, `Describe`, `Execute`, and `Sync` separately. This lets Postgres cache the parsed and planned statement, so a repeated `SELECT ... WHERE tenant_id = $1` only pays the parse and plan cost once.
+
+That distinction is why the same query can get *slower* on its sixth run: after a few executions of a prepared statement, Postgres may switch from a custom plan built for your exact parameters to a generic plan built to work for any parameters. The rows are still correct - the path to them changed.
+
+## 2. Parser: text to raw parse tree
+
+The parser is a lexer plus a grammar (a scanner and a Bison parser). The lexer chops your text into tokens - keywords, identifiers, literals, operators - and the parser assembles them into a **raw parse tree**: nested nodes such as `SelectStmt`, `ColumnRef`, and `A_Expr`.
+
+Note what this tree *doesn't* know yet:
+
+- Whether table `orders` exists.
+- What type `total` is.
+- Whether `tenant_id = 42` is even a meaningful comparison.
+
+It's just syntax. `SELECT FROM ordres` parses fine. The next stage is where it fails:
+
+```text
+ERROR:  relation "ordres" does not exist
+```
+
+A syntax error also stops here, before any table is touched:
+
+```sql
+SELECT id FROM orders WHERE;
+```
+
+```text
+ERROR:  syntax error at or near ";"
+```
+
+If you ever want to see the raw tree, set `debug_print_parse = on` and Postgres will log it. It's `Node` structs all the way down - useful, and a good reminder that the parser is not clever.
+
+## 3. Analyzer: parse tree to query tree
+
+The analyzer (sometimes called parse analysis) walks the raw tree and resolves everything against the catalogs:
+
+- Names are looked up in `pg_class`, `pg_attribute`, and friends, and turned into OIDs - integer IDs for tables, columns, types.
+- Literal `42` and `status = 'paid'` get types assigned; operators are resolved to real operator OIDs with a return type and an implementation function.
+- Parameter placeholders (`$1`) get their types inferred from context, so `tenant_id = $1` learns `$1` is a `bigint`.
+- Functions get expanded in the next stage (the rewriter) along with views and rules.
+
+The output is a `Query` node - a much richer tree than the raw parse tree, with a `jointree` for the `FROM`/`WHERE`, a target list for the outputs, a sort clause for `ORDER BY`, and a limit count for `LIMIT`.
+
+Most "the query is wrong" errors happen here, not in the parser:
+
+```text
+ERROR:  column "tenant_id" does not exist
+ERROR:  operator does not exist: text = integer
+```
+
+Both are analyzer errors: the syntax was valid, but the names or types didn't resolve.
+
+## 4. Rewriter: query tree to rewritten query tree
+
+The rewriter is the step most people skip - and the one that explains why `EXPLAIN` sometimes shows tables you never wrote in your query. It takes the analyzed `Query` tree and rewrites it by expanding anything that isn't a plain base table:
+
+- **Views.** A query against a view is replaced with a query against the view's own `Query` tree (which itself may reference other views). If your view is `SELECT ... FROM orders WHERE status = 'paid'`, then `SELECT * FROM paid_orders` becomes, after rewriting, a query directly against `orders` with that `WHERE` spliced in.
+- **Rules.** `CREATE RULE` definitions (rare outside of view machinery, plus `INSERT`/`UPDATE`/`DELETE` rules on views) are expanded the same way.
+- **Returning and auto-generated actions.** For `INSERT ... RETURNING` and updatable views, the rewriter adds the extra actions needed to produce the returned rows.
+
+Note the order: the analyzer resolves names first, so the rewriter is already working with real OIDs, not raw text. And note what doesn't change here: the rewriter never picks an index or a join order. It only expands the semantics - swapping a name for the tree it stands for - and hands the rewritten `Query` tree to the planner. If the expanded tree references something that no longer resolves, that's where you'll get an error about a missing relation deep inside a view you thought was fine.
+
+## 5. Planner: query tree to plan
+
+The planner (optimizer) decides *how* to get the rows. It doesn't change what the query means - it picks a physical route to the same answer:
+
+- **Access paths.** For the `WHERE`, should it scan the whole table, use an index on `(tenant_id, status)`, build a bitmap heap scan from several indexes, or skip partitions entirely? (Partition pruning from [Logical sharding in Postgres](/blog/logical-sharding-in-postgres) happens here.)
+- **Join order and method.** For multi-table queries, which table to drive from, and nested loop vs. hash vs. merge join. This is the most expensive decision the planner makes.
+- **Sort and aggregate strategy.** Sort-then-limit, hash aggregate vs. sorted aggregate.
+
+It makes these choices with statistics - row counts, distinct values, histograms in `pg_stats` - and a cost model: "this index scan probably reads 3 pages, that seq scan probably reads 10,000." The output is a `PlannedStmt`: a tree of `Plan` nodes, each a concrete operation like `Seq Scan`, `Index Scan`, `Hash Join`, `Sort`, or `Limit`.
+
+`EXPLAIN` shows you exactly this tree. `EXPLAIN (COSTS ...)` adds the planner's estimates. `EXPLAIN ANALYZE` runs the query and annotates each node with actual rows and actual time.
+
+For our query, a plausible plan on a well-indexed table:
+
+```text
+Limit  (cost=0.43..8.45 rows=20 width=16) (actual time=0.031..0.042 rows=20 loops=1)
+  ->  Sort  (cost=0.43..412.10 rows=2050 width=16) (actual time=0.029..0.038 rows=20 loops=1)
+        Sort Key: created_at DESC
+        ->  Index Scan using orders_tenant_status_idx on orders
+              (cost=0.43..412.10 rows=2050 width=16) (actual time=0.012..0.021 rows=2050 loops=1)
+              Index Cond: ((tenant_id = 42) AND (status = 'paid'::text))
+```
+
+`cost` and `rows` are the planner's guess; `actual time` and `actual rows` are what the executor really did. When those two disagree wildly, the plan is wrong in an interesting way - usually stale statistics or a bad estimate, not a bad index. Run `ANALYZE` after big loads and watch the estimates settle.
+
+## 6. Executor: plan to rows
+
+Execution is a tree of `PlanState` nodes wrapping the `Plan` nodes. Each node knows how to produce the next output row from its children, on demand. The top node is pulled repeatedly until it returns no more rows - the **volcano / iterator pull model**.
+
+So for the plan above, the executor works top-down in control but bottom-up in data:
+
+1. The `Limit` node asks the `Sort` node for a row.
+2. The `Sort` node, on first ask, drains its child: it asks the `Index Scan` for every matching row and collects them.
+3. The `Index Scan` walks the B-tree index, finds heap tuples for the 2,050 matching entries, checks visibility against the current snapshot (the MVCC rules: a row is visible only if it was committed before the snapshot and not deleted by a still-visible transaction), and fetches the tuple.
+4. The scan applies any remaining filter (`status = 'paid'` if the index only filtered on `tenant_id`), decompresses toasted values if needed, and hands a tuple up.
+5. The `Sort` node sorts those 2,050 rows by `created_at`, then hands them out one at a time.
+6. The `Limit` node forwards 20 rows, then reports "done" - the `Sort` node never produces the other 2,030.
+
+That pull model is the executor in one sentence: *no node runs to completion unless asked to; work happens lazily, one tuple at a time, propagating up.*
+
+Other node types follow the same rule, just composing differently. A `Hash Join` builds a hash table from one side, then probes it while streaming the other. An `Aggregate` holds state until its input is exhausted. Each row passes through tuple slots - virtual tuples pointing into buffers, or materialized tuples copied out - and through projections that evaluate the target list (`id`, `total`) on the way up.
+
+Visibility is the part people underestimate. An index scan returning fewer rows than you rolled in is often not a bug: it's MVCC doing its job, skipping your own uncommitted rows or rows deleted by concurrent transactions before your snapshot.
+
+## 7. Rows returned to the client
+
+Once the executor produces a row, it goes to a **destination receiver**. For a normal `SELECT` that's the code that formats tuples for the wire: it converts each value to text (or binary, in the extended protocol), frames it as a `DataRow` message, and flushes it to the client. When the plan is exhausted, it sends a `CommandComplete` with a tag like `SELECT 20` - the count your driver reports as `rows.length`.
+
+Two details worth knowing:
+
+- **Rows stream, they don't batch.** The client starts receiving rows as soon as the first one is produced, not after the whole query finishes. That's why a long query can deliver its first row quickly and still be slow overall - and why `fetch` cursors and portals can pause execution mid-plan, letting the client pull rows in chunks.
+- **Errors abort at the node that raised them.** A type error during evaluation, a division by zero, a constraint violation - the executor stops, the transaction rolls back to the savepoint (or to the start, if no savepoint), and the error travels back as an `ErrorResponse` message. There is no partial result; rows already sent should be treated as discarded by the driver.
+
+## Why this order matters
+
+Knowing the pipeline turns a lot of debugging into "which stage am I looking at?"
+
+- **Parse or analyze error?** Wrong identifier, wrong type - the query never reached the planner. Fix the name, not the index.
+- **Right rows, slow time?** Usually the planner chose badly (bad statistics, missing index) or the executor is doing more work than expected (seq scan over a live table, heap fetches from a bloated relation). `EXPLAIN ANALYZE` separates the two: compare estimated vs. actual rows to judge the planner, actual time to judge the executor.
+- **Slow *first* row?** Something upstream of the stream is blocking: planning, a sort draining everything, a lock wait before the first scan. The stages don't start returning until the plan is built and the top node is pulled.
+
+The query you wrote is a request. Postgres turns it into a tree, a resolved tree, a rewritten tree, a plan, and a stream - and every surprise in production is one of those transformations going somewhere you didn't expect.
