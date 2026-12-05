@@ -4,26 +4,41 @@ import { ImageResponse } from "next/og";
 
 const publicFile = (path: string) => readFile(join(process.cwd(), "public", path));
 
-const [regular, semibold, avatar] = await Promise.all([
+const [regular, semibold, background] = await Promise.all([
   publicFile("fonts/FunnelDisplay-Regular.woff"),
   publicFile("fonts/FunnelDisplay-Semibold.woff"),
-  publicFile("pf.jpg"),
+  publicFile("og-bg-wide.png"),
 ]);
 
-const avatarSrc = `data:image/jpeg;base64,${avatar.toString("base64")}`;
+const backgroundSrc = `data:image/png;base64,${background.toString("base64")}`;
 
 const styles = {
+  background: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    width: "1340px",
+    height: "775px",
+    objectFit: "cover",
+    objectPosition: "top center",
+  },
   outer: {
+    position: "relative",
+    display: "flex",
+    width: "100%",
+    height: "100%",
+    overflow: "hidden",
+    backgroundColor: "#8f9bef",
+    fontFamily: "Funnel Display",
+  },
+  content: {
     position: "relative",
     display: "flex",
     flexDirection: "column",
     justifyContent: "space-between",
     width: "100%",
     height: "100%",
-    padding: "72px 80px",
-    overflow: "hidden",
-    backgroundColor: "#ffffff",
-    fontFamily: "Funnel Display",
+    padding: "72px 80px 72px 56px",
   },
   top: {
     display: "flex",
@@ -36,7 +51,7 @@ const styles = {
     display: "flex",
     flexDirection: "column",
     alignItems: "flex-start",
-    maxWidth: "800px",
+    maxWidth: "100%",
   },
   spacer: {
     display: "flex",
@@ -56,23 +71,6 @@ const styles = {
     fontSize: "34px",
     fontWeight: 400,
     lineHeight: 1.3,
-  },
-  avatarRing: {
-    display: "flex",
-    flexShrink: 0,
-    marginTop: "40px",
-    padding: "5px",
-    borderRadius: "999px",
-    border: "1px solid #e5e5e5",
-    backgroundColor: "#ffffff",
-    boxShadow: "0 18px 50px rgba(0, 0, 0, 0.12)",
-  },
-  avatar: {
-    display: "flex",
-    width: "178px",
-    height: "178px",
-    borderRadius: "999px",
-    objectFit: "cover",
   },
   bottom: {
     display: "flex",
@@ -95,22 +93,22 @@ const styles = {
 
 const image = new ImageResponse(
   <div style={styles.outer}>
-    <div style={styles.top}>
-      <div style={styles.identity}>
-        <div style={styles.spacer} />
-        <div style={styles.title}>Abdullah Mukri</div>
-        <div style={styles.role}>Full Stack AI Engineer</div>
+    <img src={backgroundSrc} alt="" style={{ ...styles.background, position: "absolute" }} />
+    <div style={styles.content}>
+      <div style={styles.top}>
+        <div style={styles.identity}>
+          <div style={styles.spacer} />
+          <div style={styles.title}>Abdullah Mukri</div>
+          <div style={styles.role}>Full Stack AI Engineer</div>
+        </div>
       </div>
-      <div style={styles.avatarRing}>
-        <img src={avatarSrc} alt="Abdullah Mukri" style={styles.avatar} />
+      <div style={styles.bottom}>
+        <div style={styles.bio}>
+          Previously Founding Engineer at Sylow AI. I build products used by thousands of
+          developers.
+        </div>
+        <div style={styles.metaSpacer} />
       </div>
-    </div>
-    <div style={styles.bottom}>
-      <div style={styles.bio}>
-        Previously Founding Engineer at Sylow AI. I build products used by thousands of
-        developers.
-      </div>
-      <div style={styles.metaSpacer} />
     </div>
   </div>,
   {
