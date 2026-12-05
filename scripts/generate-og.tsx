@@ -38,24 +38,9 @@ const styles = {
     alignItems: "flex-start",
     maxWidth: "800px",
   },
-  pill: {
+  spacer: {
     display: "flex",
-    alignItems: "center",
-    gap: "12px",
-    borderRadius: "999px",
-    border: "1px solid #e5e5e5",
-    backgroundColor: "#f5f5f5",
-    padding: "10px 22px",
-    color: "#404040",
-    fontSize: "24px",
-    fontWeight: 400,
-  },
-  dot: {
-    display: "flex",
-    width: "12px",
-    height: "12px",
-    borderRadius: "999px",
-    backgroundColor: "#22c55e",
+    height: "52px",
   },
   title: {
     marginTop: "34px",
@@ -102,25 +87,9 @@ const styles = {
     lineHeight: 1.45,
     maxWidth: "880px",
   },
-  metaRow: {
+  metaSpacer: {
     display: "flex",
-    alignItems: "center",
-    gap: "16px",
-    marginTop: "26px",
-    color: "#737373",
-    fontSize: "24px",
-    fontWeight: 400,
-  },
-  metaDivider: {
-    display: "flex",
-    width: "4px",
-    height: "4px",
-    borderRadius: "999px",
-    backgroundColor: "#a3a3a3",
-  },
-  url: {
-    color: "#171717",
-    fontWeight: 600,
+    height: "56px",
   },
 } as const;
 
@@ -128,12 +97,9 @@ const image = new ImageResponse(
   <div style={styles.outer}>
     <div style={styles.top}>
       <div style={styles.identity}>
-        <div style={styles.pill}>
-          <div style={styles.dot} />
-          <span>Mumbai, India</span>
-        </div>
+        <div style={styles.spacer} />
         <div style={styles.title}>Abdullah Mukri</div>
-        <div style={styles.role}>Full stack Software Engineer</div>
+        <div style={styles.role}>Full Stack AI Engineer</div>
       </div>
       <div style={styles.avatarRing}>
         <img src={avatarSrc} alt="Abdullah Mukri" style={styles.avatar} />
@@ -144,11 +110,7 @@ const image = new ImageResponse(
         Previously Founding Engineer at Sylow AI. I build products used by thousands of
         developers.
       </div>
-      <div style={styles.metaRow}>
-        <span style={styles.url}>abdullahtech.dev</span>
-        <div style={styles.metaDivider} />
-        <span>Portfolio &amp; Blog</span>
-      </div>
+      <div style={styles.metaSpacer} />
     </div>
   </div>,
   {
