@@ -38,7 +38,7 @@ const styles = {
     justifyContent: "space-between",
     width: "100%",
     height: "100%",
-    padding: "72px 80px 72px 56px",
+    padding: "48px 80px 72px 56px",
   },
   top: {
     display: "flex",
@@ -60,15 +60,15 @@ const styles = {
   title: {
     marginTop: "34px",
     color: "#0a0a0a",
-    fontSize: "84px",
+    fontSize: "92px",
     fontWeight: 600,
     lineHeight: 1.05,
     letterSpacing: "-0.035em",
   },
   role: {
-    marginTop: "22px",
+    marginTop: "10px",
     color: "#525252",
-    fontSize: "34px",
+    fontSize: "37px",
     fontWeight: 400,
     lineHeight: 1.3,
   },
